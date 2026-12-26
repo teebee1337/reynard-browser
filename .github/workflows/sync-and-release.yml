@@ -1,0 +1,300 @@
+name: Sync Upstream & Release TrollStore
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag (defaults to latest)
+        required: false
+        default: ''
+        type: string
+      force:
+        description: Rebuild even if release already exists
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      tag: ${{ steps.check.outputs.tag }}
+      tipa_url: ${{ steps.check.outputs.tipa_url }}
+    steps:
+      - name: Check upstream release status
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TARGET_TAG="$INPUT_TAG"
+          else
+            TARGET_TAG="$(gh api repos/minh-ton/reynard-browser/releases/latest --jq .tag_name)"
+          fi
+          echo "Target upstream tag: $TARGET_TAG"
+
+          RELEASE_JSON="$(gh api "repos/minh-ton/reynard-browser/releases/tags/$TARGET_TAG")"
+          TIPA_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "Reynard-TrollStore.tipa") | .browser_download_url' | head -n 1)"
+          if [ -z "$TIPA_URL" ] || [ "$TIPA_URL" = "null" ]; then
+            echo "::error::Upstream release $TARGET_TAG does not have a Reynard-TrollStore.tipa asset."
+            exit 1
+          fi
+
+          SHOULD_BUILD="true"
+          if [ "$INPUT_FORCE" != "true" ]; then
+            if FORK_RELEASE="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$TARGET_TAG" 2>/dev/null)"; then
+              HAS_TIPA="$(echo "$FORK_RELEASE" | jq -r '[.assets[].name] | index("Reynard-TrollStore.tipa") != null')"
+              HAS_SOURCE="$(echo "$FORK_RELEASE" | jq -r '[.assets[].name] | index("source.json") != null')"
+              if [ "$HAS_TIPA" = "true" ] && [ "$HAS_SOURCE" = "true" ]; then
+                echo "Fork release $TARGET_TAG already has Reynard-TrollStore.tipa and source.json."
+                SHOULD_BUILD="false"
+              fi
+            fi
+          fi
+
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+          echo "tipa_url=$TIPA_URL" >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    name: Build and publish Reynard-TrollStore.tipa
+    needs: check
+    if: ${{ needs.check.outputs.should_build == 'true' }}
+    runs-on: macos-26-intel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out compact-floating-toolbar
+        uses: actions/checkout@v4
+        with:
+          ref: compact-floating-toolbar
+          fetch-depth: 0
+
+      - name: Sync compact-floating-toolbar onto upstream tag
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/minh-ton/reynard-browser.git
+          git fetch upstream main --tags
+
+          if git merge-base --is-ancestor "refs/tags/$TAG" HEAD; then
+            echo "HEAD already includes upstream tag $TAG; skipping rebase."
+          else
+            OLD_BASE="$(git merge-base upstream/main HEAD)"
+            echo "Rebasing compact-floating-toolbar from $OLD_BASE onto refs/tags/$TAG..."
+            if ! git rebase --onto "refs/tags/$TAG" "$OLD_BASE" HEAD; then
+              git rebase --abort || true
+              echo "::error::Rebase conflict onto upstream tag $TAG. Resolve manually on compact-floating-toolbar."
+              exit 1
+            fi
+            git push --force-with-lease origin HEAD:refs/heads/compact-floating-toolbar
+          fi
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: 'latest-stable'
+
+      - name: Install Rust for iOS
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Hash dependency toolchain for cache
+        id: toolchain
+        run: |
+          hash=$({
+            rustc -Vv
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-build-version
+          } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            browser/Reynard/ThirdParty/idevice/libidevice_ffi.a
+            browser/Reynard/ThirdParty/ZIPFoundation/libZIPFoundation.a
+            browser/Reynard/ThirdParty/ZIPFoundation/ZIPFoundation.swiftmodule
+          key: app-deps-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/development/build-deps.sh') }}
+
+      - name: Compile third-party dependencies
+        if: ${{ steps.deps.outputs.cache-hit != 'true' }}
+        run: ./tools/development/build-deps.sh
+
+      - name: Install prebuilt ldid
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/bin/ldid" \
+            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64"
+          chmod +x "$RUNNER_TEMP/bin/ldid"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/ldid" -h >/dev/null 2>&1 || true
+
+      - name: Prepare prebuilt Gecko dist from upstream release
+        env:
+          TIPA_URL: ${{ needs.check.outputs.tipa_url }}
+        run: |
+          set -euo pipefail
+          DIST="engine/firefox/obj-aarch64-apple-ios/dist"
+          THEME_DIR="engine/firefox/toolkit/mozapps/extensions/default-theme"
+          mkdir -p "$DIST/bin" "$DIST/include/GeckoView" "$DIST/include/mozilla" "$THEME_DIR"
+
+          curl -fL --retry 3 -o "$RUNNER_TEMP/base.tipa" "$TIPA_URL"
+          unzip -q "$RUNNER_TEMP/base.tipa" -d "$RUNNER_TEMP/base"
+
+          FW_DIR="$RUNNER_TEMP/base/Payload/Reynard.app/Frameworks"
+          cp -f "$FW_DIR/XUL" "$DIST/bin/XUL"
+          for dylib in "$FW_DIR"/*.dylib; do
+            name="$(basename "$dylib")"
+            if [ "$name" != "libswift_Concurrency.dylib" ]; then
+              cp -f "$dylib" "$DIST/bin/$name"
+            fi
+          done
+
+          cp -a "$FW_DIR/GeckoView.framework/Frameworks/." "$DIST/bin/"
+          if [ -d "$DIST/bin/default-theme" ]; then
+            cp -a "$DIST/bin/default-theme/." "$THEME_DIR/"
+            rm -rf "$DIST/bin/default-theme"
+          fi
+          if [ -f "$DIST/bin/chrome.manifest" ]; then
+            grep -v '^resource default-theme file:default-theme/$' "$DIST/bin/chrome.manifest" > "$DIST/bin/chrome.manifest.tmp" || true
+            mv "$DIST/bin/chrome.manifest.tmp" "$DIST/bin/chrome.manifest"
+          fi
+
+          RELEASE_TAG="$(tr -d '\000\r\n ' < engine/release.txt)"
+          MOZ_VER="$(echo "$RELEASE_TAG" | sed -E 's/^FIREFOX_([0-9]+)_([0-9]+)_([0-9]+)_RELEASE$/\1.\2.\3/; s/^FIREFOX_([0-9]+)_([0-9]+)_RELEASE$/\1.\2/')"
+          printf '#define MOZILLA_VERSION "%s"\n' "$MOZ_VER" > "$DIST/include/mozilla-config.h"
+
+          SRC="$RUNNER_TEMP/gecko-src"
+          mkdir -p "$SRC/widget/uikit" "$SRC/toolkit/xre" "$SRC/xpcom/base" "$SRC/mfbt"
+          RAW="https://raw.githubusercontent.com/mozilla-firefox/firefox/$RELEASE_TAG"
+          curl -fL --retry 3 -o "$SRC/widget/uikit/GeckoViewSwiftSupport.h" "$RAW/widget/uikit/GeckoViewSwiftSupport.h"
+          curl -fL --retry 3 -o "$SRC/toolkit/xre/IOSBootstrap.h" "$RAW/toolkit/xre/IOSBootstrap.h"
+          curl -fL --retry 3 -o "$SRC/xpcom/base/nsError.h" "$RAW/xpcom/base/nsError.h"
+          curl -fL --retry 3 -o "$SRC/xpcom/base/ErrorList.py" "$RAW/xpcom/base/ErrorList.py"
+          curl -fL --retry 3 -o "$SRC/mfbt/Likely.h" "$RAW/mfbt/Likely.h"
+
+          (
+            cd "$SRC"
+            git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/widget/uikit/GeckoViewSwiftSupport.h.patch"
+            git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/toolkit/xre/IOSBootstrap.h.patch"
+            git apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/widget/uikit/GeckoViewRuntimeSupport.h.patch"
+          )
+
+          cp "$SRC/widget/uikit/GeckoViewSwiftSupport.h" "$DIST/include/GeckoView/GeckoViewSwiftSupport.h"
+          cp "$SRC/widget/uikit/GeckoViewRuntimeSupport.h" "$DIST/include/GeckoView/GeckoViewRuntimeSupport.h"
+          cp "$SRC/toolkit/xre/IOSBootstrap.h" "$DIST/include/GeckoView/IOSBootstrap.h"
+          cp "$SRC/xpcom/base/nsError.h" "$DIST/include/nsError.h"
+          cp "$SRC/mfbt/Likely.h" "$DIST/include/mozilla/Likely.h"
+          python3 -c "import sys; sys.path.insert(0, '$SRC/xpcom/base'); import ErrorList; ErrorList.error_list_h(open('$DIST/include/ErrorList.h', 'w'))"
+
+      - name: Build Reynard archive
+        run: ./tools/release/build-app.sh --no-signing
+
+      - name: Create Reynard-TrollStore.tipa
+        run: ./tools/release/create-ipa.sh --trollstore
+
+      - name: Publish GitHub Release and source.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Personal fork build with opt-in Compact Floating Toolbar enabled under Settings > Appearance."
+            echo ""
+            gh api "repos/minh-ton/reynard-browser/releases/tags/$TAG" --jq '.body // ""'
+          } > "$RUNNER_TEMP/notes.md"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Reynard-TrollStore.tipa --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" dist/Reynard-TrollStore.tipa \
+              --target "$(git rev-parse HEAD)" \
+              --title "$TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          api_root = f"https://api.github.com/repos/{repo}"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def gh_get(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          releases = gh_get(f"{api_root}/releases")
+          source_data = json.loads(Path(".github/workflows/scripts/source.json").read_text(encoding="utf-8"))
+          source_data["website"] = f"https://github.com/{repo}"
+          app = source_data["apps"][0]
+          trollstore_versions = []
+
+          for release in releases:
+              if release.get("prerelease") or release.get("draft"):
+                  continue
+              tag_name = release["tag_name"]
+              commit_sha = release.get("target_commitish", "")
+              build_version = commit_sha[:7]
+              if len(commit_sha) < 7:
+                  ref = gh_get(f"{api_root}/git/ref/tags/{tag_name}")
+                  obj = ref["object"]
+                  if obj["type"] == "tag":
+                      obj = gh_get(obj["url"])["object"]
+                  build_version = obj["sha"][:7]
+
+              for asset in release.get("assets", []):
+                  if asset.get("name") != "Reynard-TrollStore.tipa":
+                      continue
+                  trollstore_versions.append({
+                      "version": tag_name,
+                      "buildVersion": build_version,
+                      "date": release["created_at"],
+                      "localizedDescription": (release.get("body") or "").replace("`", ""),
+                      "downloadURL": asset["browser_download_url"],
+                      "size": asset["size"],
+                      "minOSVersion": "14.0",
+                  })
+
+          app["versions"] = []
+          app["trollstore"] = trollstore_versions
+          app["jailbroken"] = []
+          output = json.dumps(source_data, indent=2)
+          json.loads(output)
+          Path("dist/source.json").write_text(output, encoding="utf-8")
+          PY
+
+          gh release upload "$TAG" dist/source.json --clobber
