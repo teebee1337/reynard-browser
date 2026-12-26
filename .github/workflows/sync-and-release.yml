@@ -129,7 +129,7 @@ jobs:
 
       - name: Restore cached dependencies
         id: deps
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             browser/Reynard/ThirdParty/idevice/libidevice_ffi.a
@@ -140,6 +140,16 @@ jobs:
       - name: Compile third-party dependencies
         if: ${{ steps.deps.outputs.cache-hit != 'true' }}
         run: ./tools/development/build-deps.sh
+
+      - name: Save cached dependencies
+        if: ${{ steps.deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            browser/Reynard/ThirdParty/idevice/libidevice_ffi.a
+            browser/Reynard/ThirdParty/ZIPFoundation/libZIPFoundation.a
+            browser/Reynard/ThirdParty/ZIPFoundation/ZIPFoundation.swiftmodule
+          key: app-deps-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('tools/development/build-deps.sh') }}
 
       - name: Install prebuilt ldid
         run: |
@@ -227,11 +237,11 @@ jobs:
             gh api "repos/minh-ton/reynard-browser/releases/tags/$TAG" --jq '.body // ""'
           } > "$RUNNER_TEMP/notes.md"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/Reynard-TrollStore.tipa --clobber
-            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          if gh release view -R "$GITHUB_REPOSITORY" "$TAG" >/dev/null 2>&1; then
+            gh release upload -R "$GITHUB_REPOSITORY" "$TAG" dist/Reynard-TrollStore.tipa --clobber
+            gh release edit -R "$GITHUB_REPOSITORY" "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           else
-            gh release create "$TAG" dist/Reynard-TrollStore.tipa \
+            gh release create -R "$GITHUB_REPOSITORY" "$TAG" dist/Reynard-TrollStore.tipa \
               --target "$(git rev-parse HEAD)" \
               --title "$TAG" \
               --notes-file "$RUNNER_TEMP/notes.md"
@@ -297,4 +307,4 @@ jobs:
           Path("dist/source.json").write_text(output, encoding="utf-8")
           PY
 
-          gh release upload "$TAG" dist/source.json --clobber
+          gh release upload -R "$GITHUB_REPOSITORY" "$TAG" dist/source.json --clobber
