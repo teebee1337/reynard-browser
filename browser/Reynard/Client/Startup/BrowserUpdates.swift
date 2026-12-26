@@ -37,7 +37,7 @@ final class BrowserUpdates: NSObject {
         return installedThroughTrollStore ? "trollstore" : "versions"
     }
     
-    private static let sourceURL = "https://github.com/minh-ton/reynard-browser/releases/latest/download/source.json"
+    private static let sourceURL = "https://github.com/teebee1337/reynard-browser/releases/latest/download/source.json"
     private static let versionListKeys = ["versions", "trollstore", "jailbroken"]
     
     private override init() {
